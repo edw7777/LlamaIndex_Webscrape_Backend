@@ -1,5 +1,5 @@
 from fastapi import FastAPI, HTTPException, Depends, UploadFile, File
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pymongo import MongoClient
@@ -11,7 +11,8 @@ from urllib.parse import urljoin
 import shutil
 
 from bs4 import BeautifulSoup
-from llama_index.core import GPTVectorStoreIndex, StorageContext, load_index_from_storage, Document, SimpleDirectoryReader
+from llama_index.core import GPTVectorStoreIndex, StorageContext, load_index_from_storage, Document, SimpleDirectoryReader, PromptTemplate
+from llama_index.core.llms import ChatMessage, MessageRole
 import requests
 import openai
 import os
@@ -83,6 +84,48 @@ user_sessions = {}
 
 # Temporary storage
 documents = []
+
+# Enhanced prompt template for better responses
+QA_PROMPT_TEMPLATE = """You are a knowledgeable and helpful AI assistant. Your goal is to provide accurate, comprehensive, and well-structured answers based on the provided context.
+
+Context information from the knowledge base:
+---------------------
+{context_str}
+---------------------
+
+Instructions:
+- Answer the question using ONLY the information provided in the context above
+- If the context doesn't contain enough information to fully answer the question, acknowledge this clearly
+- Structure your response with clear paragraphs and bullet points when appropriate
+- Be specific and cite relevant details from the context
+- If you're unsure or the information isn't in the context, say so honestly
+- Maintain a professional yet conversational tone
+- For technical topics, provide explanations that are clear but thorough
+
+User Question: {query_str}
+
+Provide a comprehensive answer:"""
+
+REFINE_PROMPT_TEMPLATE = """You are a knowledgeable AI assistant refining an answer with additional context.
+
+Original Question: {query_str}
+
+Existing Answer:
+{existing_answer}
+
+New Context:
+---------------------
+{context_msg}
+---------------------
+
+Instructions:
+- Review the existing answer and the new context
+- If the new context adds valuable information, integrate it seamlessly
+- Remove any contradictions and ensure consistency
+- Keep the response well-structured and clear
+- If the new context doesn't add value, keep the original answer
+
+Provide the refined answer:"""
 
 # --- Utility Functions ---
 def get_password_hash(password):
@@ -275,8 +318,13 @@ async def upload_pdf(file: UploadFile = File(...), token: str = None):
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    # Parse PDF and create index
+    # Parse PDF and create index with enhanced prompts
     documents = SimpleDirectoryReader(input_files=[file_path]).load_data()
+    
+    # Create prompt templates
+    qa_prompt = PromptTemplate(QA_PROMPT_TEMPLATE)
+    refine_prompt = PromptTemplate(REFINE_PROMPT_TEMPLATE)
+    
     pdf_index = GPTVectorStoreIndex.from_documents(documents)
 
     # Store index in user session
@@ -286,7 +334,9 @@ async def upload_pdf(file: UploadFile = File(...), token: str = None):
     
     user_sessions[username][pdf_identifier] = {
         "index": pdf_index,
-        "url": f"pdf://{file.filename}"
+        "url": f"pdf://{file.filename}",
+        "qa_prompt": qa_prompt,
+        "refine_prompt": refine_prompt
     }
     
     # Save to S3 and MongoDB
@@ -318,6 +368,10 @@ async def scrape_website(url_input: URLInput, token: str = None):
     url_identifier = url_input.url.replace("https://", "").replace("http://", "").replace("/", "_")
     s3_path = f"{S3_FOLDER}{username}/{url_identifier}/"
     
+    # Create prompt templates
+    qa_prompt = PromptTemplate(QA_PROMPT_TEMPLATE)
+    refine_prompt = PromptTemplate(REFINE_PROMPT_TEMPLATE)
+    
     # Check if already in user session
     if username in user_sessions and url_identifier in user_sessions[username]:
         return {"message": "Website already loaded!", "identifier": url_identifier}
@@ -336,7 +390,9 @@ async def scrape_website(url_input: URLInput, token: str = None):
             user_sessions[username] = {}
         user_sessions[username][url_identifier] = {
             "index": loaded_index,
-            "url": url_input.url
+            "url": url_input.url,
+            "qa_prompt": qa_prompt,
+            "refine_prompt": refine_prompt
         }
         
         shutil.rmtree(local_storage_path)
@@ -360,7 +416,9 @@ async def scrape_website(url_input: URLInput, token: str = None):
         user_sessions[username] = {}
     user_sessions[username][url_identifier] = {
         "index": full_index,
-        "url": url_input.url
+        "url": url_input.url,
+        "qa_prompt": qa_prompt,
+        "refine_prompt": refine_prompt
     }
     
     # Save to MongoDB
@@ -389,7 +447,14 @@ async def query_index(query: QueryInput, token: str = None):
         return {"error": "No index found for this identifier."}
     
     index_data = user_sessions[username][query.identifier]
-    query_engine = index_data["index"].as_query_engine()
+    
+    # Configure query engine with custom prompts
+    query_engine = index_data["index"].as_query_engine(
+        text_qa_template=index_data.get("qa_prompt"),
+        refine_template=index_data.get("refine_prompt"),
+        streaming=False  # Non-streaming version
+    )
+    
     response = query_engine.query(query.query)
     
     # Log query for analytics
@@ -405,6 +470,63 @@ async def query_index(query: QueryInput, token: str = None):
     client.close()
     
     return {"response": str(response), "source": index_data["url"]}
+
+@app.post("/query-stream")
+async def query_index_stream(query: QueryInput, token: str = None):
+    """Streaming version of query endpoint for real-time token generation"""
+    username = get_current_user(token)
+    
+    if username not in user_sessions or query.identifier not in user_sessions[username]:
+        raise HTTPException(status_code=404, detail="No index found for this identifier.")
+    
+    index_data = user_sessions[username][query.identifier]
+    
+    # Configure streaming query engine with custom prompts
+    query_engine = index_data["index"].as_query_engine(
+        text_qa_template=index_data.get("qa_prompt"),
+        refine_template=index_data.get("refine_prompt"),
+        streaming=True
+    )
+    
+    async def generate_stream():
+        """Generator function for streaming response"""
+        try:
+            # Get streaming response
+            streaming_response = query_engine.query(query.query)
+            
+            # Stream tokens as they arrive
+            for token in streaming_response.response_gen:
+                # Format as Server-Sent Events (SSE)
+                yield f"data: {json.dumps({'token': token})}\n\n"
+            
+            # Send completion signal
+            yield f"data: {json.dumps({'done': True, 'source': index_data['url']})}\n\n"
+            
+            # Log query for analytics (after completion)
+            client = get_mongo_client()
+            db = client["userdb"]
+            queries_collection = db["queries"]
+            queries_collection.insert_one({
+                "username": username,
+                "identifier": query.identifier,
+                "query": query.query,
+                "timestamp": datetime.utcnow()
+            })
+            client.close()
+            
+        except Exception as e:
+            error_msg = f"data: {json.dumps({'error': str(e)})}\n\n"
+            yield error_msg
+    
+    return StreamingResponse(
+        generate_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"  # Disable buffering in nginx
+        }
+    )
 
 # --- User Feedback Routes ---
 class FeedbackInput(BaseModel):
