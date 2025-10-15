@@ -78,10 +78,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# User session storage - stores indices per user
+user_sessions = {}
+
 # Temporary storage
 documents = []
-current_loaded_index = None
-
 
 # --- Utility Functions ---
 def get_password_hash(password):
@@ -95,6 +96,17 @@ def create_access_token(data: dict, expires_delta: timedelta):
     expire = datetime.utcnow() + expires_delta
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def get_current_user(token: str):
+    """Extract username from JWT token"""
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return username
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid token")
 
 def get_internal_links(base_url, soup):
     internal_links = set()
@@ -117,7 +129,6 @@ def split_text(text, max_length=1000):
     for i in range(0, len(words), max_length):
         yield " ".join(words[i:i + max_length])
 
-# just updated the max_depth
 def scrape_recursive(base_url, soup, max_depth=3, current_depth=0, visited=None):
     if visited is None:
         visited = set()
@@ -139,6 +150,46 @@ def scrape_recursive(base_url, soup, max_depth=3, current_depth=0, visited=None)
             scrape_recursive(base_url, sub_soup, max_depth, current_depth + 1, visited)
         except Exception:
             continue
+
+def load_user_indices(username: str):
+    """Load all user indices from S3 into memory on login"""
+    client = get_mongo_client()
+    db = client["userdb"]
+    indices_collection = db["user_indices"]
+    
+    # Get all indices for this user
+    user_indices = indices_collection.find({"username": username})
+    
+    if username not in user_sessions:
+        user_sessions[username] = {}
+    
+    for idx_record in user_indices:
+        url_identifier = idx_record["url_identifier"]
+        s3_path = f"{S3_FOLDER}{username}/{url_identifier}/"
+        
+        try:
+            local_storage_path = f"storage_{username}_{url_identifier}"
+            os.makedirs(local_storage_path, exist_ok=True)
+            
+            for file_name in ["default__vector_store.json", "docstore.json", "graph_store.json", "index_store.json"]:
+                s3_client.download_file(S3_BUCKET_NAME, s3_path + file_name, os.path.join(local_storage_path, file_name))
+            
+            storage_context = StorageContext.from_defaults(persist_dir=local_storage_path)
+            loaded_index = load_index_from_storage(storage_context)
+            
+            user_sessions[username][url_identifier] = {
+                "index": loaded_index,
+                "url": idx_record["url"]
+            }
+            
+            # Clean up local files after loading into memory
+            shutil.rmtree(local_storage_path)
+            
+        except Exception as e:
+            logging.error(f"Error loading index {url_identifier} for user {username}: {str(e)}")
+    
+    client.close()
+    logging.info(f"Loaded {len(user_sessions.get(username, {}))} indices for user {username}")
 
 
 # --- Authentication Routes ---
@@ -188,34 +239,36 @@ async def login(user: LoginUser):
     db_user = users_collection.find_one({"username": user.username})
     if not db_user or not verify_password(user.password, db_user["password"]):
         raise HTTPException(status_code=400, detail="Invalid credentials")
+    
+    # Load user's indices into memory
+    load_user_indices(user.username)
+    
     access_token = create_access_token(data={"sub": user.username}, expires_delta=timedelta(minutes=60))
+    client.close()
     return {"access_token": access_token, "token_type": "bearer"}
+
+@app.post("/logout")
+async def logout(token: str):
+    """Clear user session data on logout"""
+    username = get_current_user(token)
+    if username in user_sessions:
+        del user_sessions[username]
+    return {"message": "Logged out successfully"}
 
 @app.get("/api/me")
 async def read_user_data(token: str):
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username = payload.get("sub")
-        if username is None:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        return {"username": username}
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+    username = get_current_user(token)
+    return {"username": username}
 
 @app.get("/me")
 async def read_user_data(token: str):
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        username = payload.get("sub")
-        if username is None:
-            raise HTTPException(status_code=401, detail="Invalid token")
-        return {"username": username}
-    except JWTError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+    username = get_current_user(token)
+    return {"username": username}
 
 # PDF upload 
 @app.post("/upload-pdf")
-async def upload_pdf(file: UploadFile = File(...)):
+async def upload_pdf(file: UploadFile = File(...), token: str = None):
+    username = get_current_user(token)
     file_path = os.path.join(UPLOAD_DIR, file.filename)
     
     # Save file locally
@@ -226,33 +279,74 @@ async def upload_pdf(file: UploadFile = File(...)):
     documents = SimpleDirectoryReader(input_files=[file_path]).load_data()
     pdf_index = GPTVectorStoreIndex.from_documents(documents)
 
-    # Store index in memory
-    global current_loaded_index
-    current_loaded_index = pdf_index
+    # Store index in user session
+    pdf_identifier = file.filename.replace(".pdf", "").replace(" ", "_")
+    if username not in user_sessions:
+        user_sessions[username] = {}
+    
+    user_sessions[username][pdf_identifier] = {
+        "index": pdf_index,
+        "url": f"pdf://{file.filename}"
+    }
+    
+    # Save to S3 and MongoDB
+    s3_path = f"{S3_FOLDER}{username}/{pdf_identifier}/"
+    pdf_index.storage_context.persist(persist_dir="storage")
+    for filename in os.listdir("storage"):
+        s3_client.upload_file(os.path.join("storage", filename), S3_BUCKET_NAME, s3_path + filename)
+    
+    client = get_mongo_client()
+    db = client["userdb"]
+    indices_collection = db["user_indices"]
+    indices_collection.insert_one({
+        "username": username,
+        "url_identifier": pdf_identifier,
+        "url": f"pdf://{file.filename}",
+        "created_at": datetime.utcnow()
+    })
+    client.close()
 
-    return {"message": f"PDF '{file.filename}' processed and indexed!"}
+    return {"message": f"PDF '{file.filename}' processed and indexed!", "identifier": pdf_identifier}
 
 # --- Scraping Routes ---
 class URLInput(BaseModel):
     url: str
 
 @app.post("/scrape")
-async def scrape_website(url_input: URLInput):
-    global current_loaded_index
+async def scrape_website(url_input: URLInput, token: str = None):
+    username = get_current_user(token)
     url_identifier = url_input.url.replace("https://", "").replace("http://", "").replace("/", "_")
-    s3_path = f"{S3_FOLDER}{url_identifier}/"
+    s3_path = f"{S3_FOLDER}{username}/{url_identifier}/"
+    
+    # Check if already in user session
+    if username in user_sessions and url_identifier in user_sessions[username]:
+        return {"message": "Website already loaded!", "identifier": url_identifier}
+    
+    # Check if exists in S3
     try:
         s3_client.head_object(Bucket=S3_BUCKET_NAME, Key=s3_path + "default__vector_store.json")
-        local_storage_path = "storage"
+        local_storage_path = f"storage_{username}_{url_identifier}"
         os.makedirs(local_storage_path, exist_ok=True)
         for file_name in ["default__vector_store.json", "docstore.json", "graph_store.json", "index_store.json"]:
             s3_client.download_file(S3_BUCKET_NAME, s3_path + file_name, os.path.join(local_storage_path, file_name))
         storage_context = StorageContext.from_defaults(persist_dir=local_storage_path)
-        current_loaded_index = load_index_from_storage(storage_context)
-        #Index loaded successfully from S3
-        return {"message": "Website successfully loaded!"}
+        loaded_index = load_index_from_storage(storage_context)
+        
+        if username not in user_sessions:
+            user_sessions[username] = {}
+        user_sessions[username][url_identifier] = {
+            "index": loaded_index,
+            "url": url_input.url
+        }
+        
+        shutil.rmtree(local_storage_path)
+        return {"message": "Website successfully loaded!", "identifier": url_identifier}
     except ClientError:
         pass
+    
+    # Scrape new website
+    global documents
+    documents = []
     response = requests.get(url_input.url, headers={"User-Agent": "Mozilla/5.0"})
     soup = BeautifulSoup(response.content, "html.parser")
     scrape_recursive(url_input.url, soup, max_depth=3)
@@ -260,19 +354,136 @@ async def scrape_website(url_input: URLInput):
     full_index.storage_context.persist(persist_dir="storage")
     for filename in os.listdir("storage"):
         s3_client.upload_file(os.path.join("storage", filename), S3_BUCKET_NAME, s3_path + filename)
-    current_loaded_index = full_index
-    #Webscrape complete and index created
-    return {"message": "Website successfully loaded!"}
+    
+    # Store in user session
+    if username not in user_sessions:
+        user_sessions[username] = {}
+    user_sessions[username][url_identifier] = {
+        "index": full_index,
+        "url": url_input.url
+    }
+    
+    # Save to MongoDB
+    client = get_mongo_client()
+    db = client["userdb"]
+    indices_collection = db["user_indices"]
+    indices_collection.insert_one({
+        "username": username,
+        "url_identifier": url_identifier,
+        "url": url_input.url,
+        "created_at": datetime.utcnow()
+    })
+    client.close()
+    
+    return {"message": "Website successfully loaded!", "identifier": url_identifier}
 
 class QueryInput(BaseModel):
-  query:str
+    query: str
+    identifier: str  # URL or PDF identifier
+
 @app.post("/query")
-async def query_index(query: QueryInput):
-    if current_loaded_index is None:
-        return {"error": "No index is currently loaded."}
-    query_engine = current_loaded_index.as_query_engine()
+async def query_index(query: QueryInput, token: str = None):
+    username = get_current_user(token)
+    
+    if username not in user_sessions or query.identifier not in user_sessions[username]:
+        return {"error": "No index found for this identifier."}
+    
+    index_data = user_sessions[username][query.identifier]
+    query_engine = index_data["index"].as_query_engine()
     response = query_engine.query(query.query)
-    return {"response": str(response)}
+    
+    # Log query for analytics
+    client = get_mongo_client()
+    db = client["userdb"]
+    queries_collection = db["queries"]
+    queries_collection.insert_one({
+        "username": username,
+        "identifier": query.identifier,
+        "query": query.query,
+        "timestamp": datetime.utcnow()
+    })
+    client.close()
+    
+    return {"response": str(response), "source": index_data["url"]}
+
+# --- User Feedback Routes ---
+class FeedbackInput(BaseModel):
+    query: str
+    response: str
+    identifier: str
+    rating: int  # 1-5 stars
+    comment: str = ""
+
+@app.post("/feedback")
+async def submit_feedback(feedback: FeedbackInput, token: str = None):
+    """Submit user feedback on query responses"""
+    username = get_current_user(token)
+    
+    if feedback.rating < 1 or feedback.rating > 5:
+        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5")
+    
+    client = get_mongo_client()
+    db = client["userdb"]
+    feedback_collection = db["feedback"]
+    
+    feedback_collection.insert_one({
+        "username": username,
+        "identifier": feedback.identifier,
+        "query": feedback.query,
+        "response": feedback.response,
+        "rating": feedback.rating,
+        "comment": feedback.comment,
+        "timestamp": datetime.utcnow()
+    })
+    client.close()
+    
+    return {"message": "Feedback submitted successfully"}
+
+@app.get("/feedback/stats")
+async def get_feedback_stats(token: str = None):
+    """Get feedback statistics for the current user"""
+    username = get_current_user(token)
+    
+    client = get_mongo_client()
+    db = client["userdb"]
+    feedback_collection = db["feedback"]
+    
+    feedbacks = list(feedback_collection.find({"username": username}))
+    
+    if not feedbacks:
+        client.close()
+        return {"total_feedback": 0, "average_rating": 0}
+    
+    total = len(feedbacks)
+    avg_rating = sum(f["rating"] for f in feedbacks) / total
+    
+    client.close()
+    return {
+        "total_feedback": total,
+        "average_rating": round(avg_rating, 2),
+        "rating_distribution": {
+            "5_stars": len([f for f in feedbacks if f["rating"] == 5]),
+            "4_stars": len([f for f in feedbacks if f["rating"] == 4]),
+            "3_stars": len([f for f in feedbacks if f["rating"] == 3]),
+            "2_stars": len([f for f in feedbacks if f["rating"] == 2]),
+            "1_star": len([f for f in feedbacks if f["rating"] == 1])
+        }
+    }
+
+@app.get("/user/indices")
+async def get_user_indices(token: str = None):
+    """Get all loaded indices for the current user"""
+    username = get_current_user(token)
+    
+    if username not in user_sessions:
+        return {"indices": []}
+    
+    indices = [
+        {"identifier": key, "url": value["url"]}
+        for key, value in user_sessions[username].items()
+    ]
+    
+    return {"indices": indices}
 
 # Redirect to docs by default
 @app.get("/api/")
